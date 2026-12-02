@@ -517,8 +517,9 @@ def main(argv: list[str] | None = None, http=None, sleep=time.sleep, now=None) -
         sp = argparse.ArgumentParser(prog="bridge.py setup", description="Connect this bridge to your Miara family by signing in.")
         sp.add_argument("--name", default="Device bridge", help="what it's called in Miara (up to 40 characters)")
         sp.add_argument("--read", action="store_true", help="also ask to read the log (not needed to send)")
+        sp.add_argument("--plans", action="store_true", help="also ask to send care plans (write:plans), for a bridge that sends a plan the family gave it")
         sa = sp.parse_args(given[1:])
-        scopes = ["write:events", "write:observations"] + (["read"] if sa.read else [])
+        scopes = ["write:events", "write:observations"] + (["read"] if sa.read else []) + (["write:plans"] if sa.plans else [])
         client = Client(os.environ.get("MIARA_BASE", DEFAULT_BASE), "", http=http, sleep=sleep)
         try:
             return link.setup(client, name=sa.name, scopes=scopes, sleep=sleep)

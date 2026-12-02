@@ -70,7 +70,7 @@ Only when the sandbox run is right. Give the person one command to run themselve
 
 1. **Get Python ready.** Find Python 3.10 or newer; if the computer has none that works, offer to install `uv` and use it. Make `.venv` and install `requirements.txt`. No manual `pip` or `venv` steps for the person.
 2. **Sign in to the device**, asking for the email, password and any code it sends, in the terminal. Ask for a wrong password again; don't exit. Keep the session, not the password.
-3. **Connect to Miara**: `python bridge.py setup --name "<device> bridge"` (add `--read` only if your code reads the log). It opens Miara in their browser (or prints the link and code when no browser can open, e.g. over SSH); they sign in, check the code matches the terminal, choose the children and approve. The page tells them to go back to the terminal, and the bridge picks up the token by itself and saves `MIARA_TOKEN` to `.env` (mode 600).
+3. **Connect to Miara**: `python bridge.py setup --name "<device> bridge"` (add `--read` only if your code reads the log, `--plans` only if it sends a care plan, see below). It opens Miara in their browser (or prints the link and code when no browser can open, e.g. over SSH); they sign in, check the code matches the terminal, choose the children and approve. The page tells them to go back to the terminal, and the bridge picks up the token by itself and saves `MIARA_TOKEN` to `.env` (mode 600).
 4. **Match the children.** Match the device's babies to Miara's children by first name and confirm each match; otherwise let them pick from a numbered list. Save the mapping to `.env`.
 5. **Show, then ask.** Do a dry run against their family and show what will be added, in words ("2 sleeps, 1 diaper"), then ask before sending. Nothing goes on no.
 6. **Offer to keep it running** (step 6).
@@ -86,6 +86,34 @@ Then `python bridge.py --dry-run` and `python bridge.py` against their real fami
 On a Mac, have setup install and load a LaunchAgent itself (`launchctl bootstrap gui/$UID`, `KeepAlive`, logs next to the script) rather than asking the person to copy a plist. A LaunchAgent runs only while they're logged in, so on an always-on Mac check and tell them, in the System Settings words, what's missing: **Energy → Prevent automatic sleeping when the display is off** (`pmset -g custom` shows AC `sleep`), **Start up automatically after a power failure** (`autorestart`), and **Users & Groups → Automatically log in as** (`defaults read /Library/Preferences/com.apple.loginwindow autoLoginUser`). With FileVault on, automatic login is off, so after a restart someone has to log in; for planned restarts, `sudo fdesetup authrestart` keeps it running. On a laptop, only mention sleep while on the power adapter. Never change these settings yourself.
 
 Elsewhere, pick the file in `schedule/` for where it runs: cron, launchd (macOS), a systemd timer (Linux), or `.github/workflows/bridge.yml` (and explain the trade-off: the device login becomes a GitHub secret). If the person wants it fresh (a sleep showing while it happens), run `python bridge.py --every 120` under `KeepAlive` or `Restart=always` instead: it syncs every 2 minutes, and right away when someone opens Miara. Otherwise every 15 minutes to an hour is plenty. Replace the example paths. Confirm one scheduled run worked by reading its log.
+
+## Sending a care plan
+
+Entries and readings are what happened. A **plan** is what the family or their clinician said to do ("nurse, then top up 30 ml, then pump, every 3 hours"); Miara shows it on Today with the next step and checks steps off from what gets logged. Send one only when a person gave the device or app a plan and wants it in Miara (a pump or feeding app with its own schedule, say). Never make one up, never fill one in from a device's defaults, and never write a plan from readings.
+
+- **Scope.** `POST /plans` needs `write:plans`: `python bridge.py setup --plans`, or tick it in the app. A bridge that only sends entries doesn't ask for it. `GET /plans` reads plans back with today's rounds and needs `read`.
+- **Rules.** Their words and numbers only: never suggest, work out or adjust an amount, a time, how often or a medicine, and never say whether a plan is right. Before sending, show the person the whole plan in plain words (every step, time and amount, how often, from when to when) and send only after they say yes. A `dose` step needs a medicine id the family already has in Miara; if the device doesn't know it, leave that step out and say so.
+- **Shape.** One JSON document, version 1. The same `key` from the same bridge for the same child replaces the plan, so resending after a change is safe; a plan a parent paused stays paused. A field or step kind version 1 doesn't know is a `400` naming it.
+
+```json
+{
+  "version": 1, "key": "triple-feeding", "title": "Feeding plan", "note": "From our lactation visit",
+  "starts": "2026-11-30", "ends": "2026-12-14",
+  "rules": [{
+    "id": "round",
+    "repeat": { "every": "3h", "from": { "last": "feed", "edge": "start" }, "night": { "between": ["23:00", "05:00"], "every": "4h" } },
+    "steps": [
+      { "id": "nurse", "kind": "nurse", "label": "Nurse", "note": "Both sides" },
+      { "id": "top", "kind": "bottle", "label": "Top up", "amount": { "value": 30, "unit": "ml" }, "after": "previous", "within": "10m" },
+      { "id": "pump", "kind": "pump", "duration": "15m", "after": "previous", "within": "20m", "skip": { "between": ["23:00", "05:00"] } }
+    ]
+  }]
+}
+```
+
+Send it with `client.request("POST", "/plans", document)` (the client adds the idempotency key). `repeat` is `every` with `from`, or `at` (clock times like `["08:00", "14:00"]`). `kind` is one of `nurse`, `bottle`, `pump`, `sleep`, `diaper`, `dose`, `tummy_time`, `skin_to_skin`, `solids`, `activity`, `custom`. Amounts are `ml`, `oz`, `g`, `drops`, `mg`, `mcg` or `iu`; durations look like `10m` or `3h`. One-off steps go in `items`. End a plan with `POST /plans:end` and its `key`.
+
+Test it on the sandbox first, like everything else. The full field list and what `GET /plans` reads back (`next`, `rounds`, `items`): https://getmiara.com/developers#up-next.
 
 ## When something goes wrong
 
