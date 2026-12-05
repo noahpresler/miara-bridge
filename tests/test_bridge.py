@@ -275,9 +275,11 @@ class OnlyWhatChangedTests(unittest.TestCase):
 
 class WaitTests(unittest.TestCase):
     def test_returns_early_when_miara_asks(self):
-        http = FakeHttp(Resp(200, {"woken": False}), Resp(200, {"woken": True}))
-        self.assertTrue(bridge.wait_for_next(client(http), 120, {}, sleep=lambda s: None))
+        http = FakeHttp(Resp(200, {"woken": False}), Resp(200, {"woken": True, "reason": "monitor_watch"}))
+        state = {}
+        self.assertTrue(bridge.wait_for_next(client(http), 120, state, sleep=lambda s: None))
         self.assertIn("/wait?timeout=25", http.calls[0]["url"])
+        self.assertEqual(state["last_wake_reason"], "monitor_watch")
 
     def test_older_miara_gets_a_plain_sleep(self):
         http = FakeHttp(Resp(404, {"error": {"code": "not_found", "message": "No such endpoint."}}))

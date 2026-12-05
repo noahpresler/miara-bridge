@@ -70,10 +70,10 @@ DEVICE_PASSWORD=...
 
 ### Your real family
 
-1. `python bridge.py setup --name "Nursery bridge"`. It opens Miara in your browser, like `gh auth login` (over SSH or with no screen, it prints the link to open elsewhere). Sign in to Miara, check the code matches, choose the children and approve. The bridge saves its token to `.env` as `MIARA_TOKEN`, and the child's id as `MIARA_CHILD_ID` when there's one. It asks to add entries and readings; add `--read` if your code also reads the log.
+1. `python bridge.py setup --name "Nursery bridge"`. It opens Miara in your browser, like `gh auth login` (over SSH or with no screen, it prints the link to open elsewhere). Sign in to Miara, check the code matches, choose the children and approve. The bridge saves its token to `.env` as `MIARA_TOKEN`, and the child's id as `MIARA_CHILD_ID` when there's one. It asks to add entries and readings; add `--read` if your code also reads the log, `--plans` if it sends a care plan, or `--monitors` if it connects a live baby monitor.
 2. `python bridge.py --dry-run`, then `python bridge.py`.
 
-Or make the token yourself: in the Miara app, Profile → AI Assistants, Apps, & Devices → New connection. Give it a name, pick the children and the scopes (`write:events` for entries, `write:observations` for readings, `write:plans` only if the bridge sends a care plan the family gave it; the skill has the rules). The token is shown once. Put it in `.env` as `MIARA_TOKEN`, and the child's id in `MIARA_CHILD_ID` (or pass `--child`). `GET /children` lists the ids.
+Or make the token yourself: in the Miara app, Profile → AI Assistants, Apps, & Devices → New connection. Give it a name, pick the children and the scopes (`write:events` for entries, `write:observations` for readings, `write:plans` only if the bridge sends a care plan the family gave it, `write:monitors` only if it connects a baby monitor camera; the skill has the rules). The token is shown once. Put it in `.env` as `MIARA_TOKEN`, and the child's id in `MIARA_CHILD_ID` (or pass `--child`). `GET /children` lists the ids.
 
 The connection shows in the app with the others, where anyone who can manage it can turn it off or undo everything it added.
 
