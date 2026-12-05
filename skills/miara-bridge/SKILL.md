@@ -1,6 +1,6 @@
 ---
 name: miara-bridge
-description: Build a bridge that sends a person's own device or service data (sleep, feeds, diapers, pumps, room readings, vitals) to their Miara log. Use when someone wants data from a baby monitor, tracker, sensor or export file in Miara, or asks to write, test or schedule a Miara bridge.
+description: Build a bridge that sends a person's own device or service data (sleep, feeds, diapers, pumps, room readings, vitals, care plans, and live baby monitor video/snapshots) to their Miara log. Use when someone wants data or live camera video from a baby monitor, tracker, sensor or export file in Miara, or asks to write, test or schedule a Miara bridge.
 ---
 
 # Build a Miara bridge
@@ -25,7 +25,7 @@ Reference: https://getmiara.com/developers/llms.txt (short) and https://getmiara
 Ask, one thing at a time:
 - Which device or service is it, and which child is it for?
 - How does its data come out? An official export (a file or a download), an API they can log in to, or a file or database on their own machine? Prefer the official way over anything that imitates the app.
-- What does it record? Sleeps, feeds, diapers, pumps (entries), and room temperature, humidity, sound, sleep stages, heart rate, oxygen, breathing (readings), or something else?
+- What does it record? Sleeps, feeds, diapers, pumps (entries), room temperature, humidity, sound, sleep stages, heart rate, oxygen, breathing (readings), live camera video or snapshots (baby monitor), or something else?
 - Where will it run? Their own computer or a small always-on machine is the default. GitHub Actions is possible but puts the device login in GitHub secrets; say so.
 
 Then look at what the service really returns before writing `map`. Add a `probe` command that signs in and prints, without personal data, which calls answer, how many items each returns, and the keys and types they have. Documented or remembered endpoints are often wrong: one may answer 404 or 422 while another holds the data, and one may take a count where you expected a time range. If everything comes back empty, ask whether the device has been used lately before changing code.
@@ -70,7 +70,7 @@ Only when the sandbox run is right. Give the person one command to run themselve
 
 1. **Get Python ready.** Find Python 3.10 or newer; if the computer has none that works, offer to install `uv` and use it. Make `.venv` and install `requirements.txt`. No manual `pip` or `venv` steps for the person.
 2. **Sign in to the device**, asking for the email, password and any code it sends, in the terminal. Ask for a wrong password again; don't exit. Keep the session, not the password.
-3. **Connect to Miara**: `python bridge.py setup --name "<device> bridge"` (add `--read` only if your code reads the log, `--plans` only if it sends a care plan, see below). It opens Miara in their browser (or prints the link and code when no browser can open, e.g. over SSH); they sign in, check the code matches the terminal, choose the children and approve. The page tells them to go back to the terminal, and the bridge picks up the token by itself and saves `MIARA_TOKEN` to `.env` (mode 600).
+3. **Connect to Miara**: `python bridge.py setup --name "<device> bridge"` (add `--read` only if your code reads the log, `--plans` only if it sends a care plan, `--monitors` only if it connects a baby monitor camera; see below). It opens Miara in their browser (or prints the link and code when no browser can open, e.g. over SSH); they sign in, check the code matches the terminal, choose the children and approve. The page tells them to go back to the terminal, and the bridge picks up the token by itself and saves `MIARA_TOKEN` to `.env` (mode 600).
 4. **Match the children.** Match the device's babies to Miara's children by first name and confirm each match; otherwise let them pick from a numbered list. Save the mapping to `.env`.
 5. **Show, then ask.** Do a dry run against their family and show what will be added, in words ("2 sleeps, 1 diaper"), then ask before sending. Nothing goes on no.
 6. **Offer to keep it running** (step 6).
@@ -114,6 +114,40 @@ Entries and readings are what happened. A **plan** is what the family or their c
 Send it with `client.request("POST", "/plans", document)` (the client adds the idempotency key). `repeat` is `every` with `from`, or `at` (clock times like `["08:00", "14:00"]`). `kind` is one of `nurse`, `bottle`, `pump`, `sleep`, `diaper`, `dose`, `tummy_time`, `skin_to_skin`, `solids`, `activity`, `custom`. Amounts are `ml`, `oz`, `g`, `drops`, `mg`, `mcg` or `iu`; durations look like `10m` or `3h`. One-off steps go in `items`. End a plan with `POST /plans:end` and its `key`.
 
 Test it on the sandbox first, like everything else. The full field list and what `GET /plans` reads back (`next`, `rounds`, `items`): https://getmiara.com/developers#up-next.
+
+## Live baby monitor video and snapshots
+
+A baby monitor bridge can also show the child's nursery camera right in Miara — on Today and inside the active sleep card — alongside the latest still frame and room readings (`room_temp_c`, `humidity`, `sound_db` from the last 30 minutes). Tapping Play opens live video muted by default, with optional nursery audio and full-screen zoom. Only parents and caregivers see it; viewers never do.
+
+- **Scope.** Monitor endpoints need `write:monitors`: `python bridge.py setup --monitors`, or tick Baby monitor in the app. Don't ask for it unless the person wants their camera in Miara. The public sandbox token does not include `write:monitors`, so test entries and readings on the sandbox first, then test the camera against their real family once connected.
+- **Rules.** Only connect a camera the person owns and asked to put in Miara. Never record, archive, upload or analyze video or audio anywhere outside the live WebRTC connection (or the single latest still frame to `POST /monitors:snapshot`): no cloud recording, no AI vision analysis, no cry or motion classification. Never put camera credentials or stream URLs in `raw`, logs or error messages.
+- **Register the camera.** Call `POST /monitors` once per child on startup, and again whenever `status` (`online`, `offline`, `camera_off`, `busy`), `night_vision` (`true`, `false`, `null`) or `capabilities` (subset of `["video", "audio", "snapshot"]`) change:
+
+```json
+{
+  "child_id": "...",
+  "label": "Nursery camera",
+  "capabilities": ["video", "audio", "snapshot"],
+  "transport": "webrtc_signaled",
+  "status": "online",
+  "night_vision": true
+}
+```
+
+- **Pick a transport.**
+  - `webrtc_signaled` (recommended for a bridge running at home behind NAT): no open ports or public URL. Miara relays the SDP offer and answer over HTTPS and provides ephemeral TURN credentials alongside STUN.
+  - `whep`: when the person already runs a reachable WHEP server (like go2rtc or MediaMTX). Set `stream_url` (and optional `stream_auth`, sent as `Authorization`; Miara prefixes `Bearer ` unless it already starts with `Bearer ` or `Basic `). Miara POSTs the SDP offer with `Content-Type: application/sdp` and `Accept: application/sdp`, and sends `DELETE` to the returned `Location` URL when video closes.
+  - `hls`: when a reachable HLS `.m3u8` URL is available. Played natively on iOS and Android with optional `Authorization` from `stream_auth`.
+  - `snapshot_only`: still frames via `POST /monitors:snapshot`, without live streaming.
+- **How `webrtc_signaled` works.**
+  1. **Stay awake on `GET /wait`.** A live camera bridge must keep running under LaunchAgent (`KeepAlive`) or systemd (`Restart=always`) — not cron. `GET /wait` answers `{"woken": true, "reason": ...}` within a second: handle `app_opened` (normal sync), `monitor_watch` (answer right away — the app times out after 20 seconds), `monitor_stop` (check sessions and stop any that ended), and `monitor_snapshot` (upload a fresh still frame).
+  2. **Read the offer and ICE servers.** Call `GET /monitors:sessions` to get open sessions (`requested`, `answered`, `active`) and `ice_servers` (ephemeral Cloudflare TURN when configured, STUN fallback otherwise). Each `requested` session has `offer_sdp`: Unified Plan with `recvonly` video (and `recvonly` audio if `"audio"` is in `capabilities`) and ICE candidates already gathered.
+  3. **Answer with send-only media (non-trickle).** Create a WebRTC peer connection using the returned `ice_servers`, attach send-only camera video (H.264 or VP8; H.264 uses hardware decode on iOS and Android) and optional Opus audio, wait for ICE gathering to finish completely (there is no trickle ICE endpoint), and post `answer_sdp` with `state: "answered"` to `POST /monitors:answer`. Send `state: "active"` once ICE connects, or `busy`, `offline` or `failed` with `error_code` (`stream_limit`, `camera_off`, `offline`, `failed`) if the camera can't stream. In Python, `aiortc` + PyAV (or `ffmpeg` / `go2rtc` feeding `aiortc`) is the usual way to bridge RTSP/RTMP/RTMPS feeds into `webrtc_signaled`.
+  4. **Stop pulling video as soon as nobody's watching.** Don't stream from the camera while idle — start pulling on `monitor_watch`. While streaming, keep the `GET /wait` loop responsive (run WebRTC sessions in an `asyncio` loop or background thread) and check `GET /monitors:sessions` on `monitor_stop` and every 10–15 seconds. The app heartbeats every 15 seconds and Miara automatically closes stale sessions after 45 seconds. When a session is no longer listed, tear down its peer connection and stop pulling from the camera.
+  5. **Respect the Live camera toggle.** A parent can turn **Live camera** off per connection in Miara without disabling sleep entries or room readings; Miara immediately ends active sessions and wakes the bridge with `monitor_stop`. Stop streaming and don't try to re-open a session.
+- **Snapshots and removal.** Upload a fresh JPEG, PNG or WebP (<= 1.5 MB decoded; a ~720p JPEG is plenty) to `POST /monitors:snapshot` on startup, periodically (e.g. every few minutes while awake or during a sleep), and whenever `GET /wait` wakes with `monitor_snapshot`. Remove the camera cleanly with `POST /monitors:remove` (`{"child_id": "..."}`) if the person removes it.
+
+Full reference: https://getmiara.com/developers#monitors.
 
 ## When something goes wrong
 

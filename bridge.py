@@ -487,9 +487,10 @@ def wait_for_next(client: Client, seconds: float, state: dict, clock=time.monoto
     """Wait up to `seconds` for the next run. Returns True if Miara asked for it early.
 
     Miara's GET /wait holds the request open (up to 25 seconds at a time) and answers
-    {"woken": true} as soon as someone in the family opens the app, so a bridge that keeps
-    running picks up new data within seconds instead of at its next turn. A Miara without
-    /wait (404) gets a plain sleep.
+    {"woken": true, "reason": ...} as soon as someone in the family opens the app or taps a
+    monitor, so a bridge that keeps running picks up new data or watch requests within a second
+    instead of at its next turn. The wake reason is saved in state["last_wake_reason"]. A Miara
+    without /wait (404) gets a plain sleep.
     """
     deadline = clock() + seconds
     while (left := deadline - clock()) > 1:
@@ -497,7 +498,9 @@ def wait_for_next(client: Client, seconds: float, state: dict, clock=time.monoto
             sleep(left)
             return False
         try:
-            if client.request("GET", f"/wait?timeout={int(min(left, 25))}").get("woken"):
+            res = client.request("GET", f"/wait?timeout={int(min(left, 25))}")
+            if res.get("woken"):
+                state["last_wake_reason"] = res.get("reason") or "app_opened"
                 return True
         except DailyLimit:
             raise
@@ -518,8 +521,14 @@ def main(argv: list[str] | None = None, http=None, sleep=time.sleep, now=None) -
         sp.add_argument("--name", default="Device bridge", help="what it's called in Miara (up to 40 characters)")
         sp.add_argument("--read", action="store_true", help="also ask to read the log (not needed to send)")
         sp.add_argument("--plans", action="store_true", help="also ask to send care plans (write:plans), for a bridge that sends a plan the family gave it")
+        sp.add_argument("--monitors", action="store_true", help="also ask to connect a live baby monitor (write:monitors)")
         sa = sp.parse_args(given[1:])
-        scopes = ["write:events", "write:observations"] + (["read"] if sa.read else []) + (["write:plans"] if sa.plans else [])
+        scopes = (
+            ["write:events", "write:observations"]
+            + (["read"] if sa.read else [])
+            + (["write:plans"] if sa.plans else [])
+            + (["write:monitors"] if sa.monitors else [])
+        )
         client = Client(os.environ.get("MIARA_BASE", DEFAULT_BASE), "", http=http, sleep=sleep)
         try:
             return link.setup(client, name=sa.name, scopes=scopes, sleep=sleep)

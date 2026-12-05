@@ -99,6 +99,12 @@ class SetupTest(unittest.TestCase):
             bridge.main(["setup", "--plans"], http=http, sleep=lambda s: None)
         self.assertEqual(http.calls[0]["body"]["scopes"], ["write:events", "write:observations", "write:plans"])
 
+    def test_bridge_setup_can_ask_to_connect_monitors(self):
+        http = FakeHttp(Resp(200, LINK), Resp(200, {"status": "denied"}))
+        with mock.patch.object(link, "has_browser", return_value=False), mock.patch.object(link, "write_env_value"):
+            bridge.main(["setup", "--monitors"], http=http, sleep=lambda s: None)
+        self.assertEqual(http.calls[0]["body"]["scopes"], ["write:events", "write:observations", "write:monitors"])
+
 
 if __name__ == "__main__":
     unittest.main()
