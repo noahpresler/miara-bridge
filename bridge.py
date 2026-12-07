@@ -11,6 +11,7 @@ Run it:   python bridge.py setup                (connect to your family: sign in
           python bridge.py --sandbox            (public sandbox, made-up family)
           python bridge.py --sandbox --dry-run  (show what it would send, send nothing)
           python bridge.py                      (your family: needs MIARA_TOKEN, MIARA_CHILD_ID)
+          python bridge.py import --days 30     (import older history, skipping overlaps in Miara)
           python bridge.py --every 120          (keep running; sooner when someone opens Miara)
 
 Your device login stays in your own environment. This file never sends it to Miara.
@@ -45,6 +46,8 @@ DECLARED_METRICS = [
 # services finish or correct a record after the fact (a sleep gets its end, a feed its amount);
 # re-reading a window catches that. Rows that haven't changed since they were sent aren't sent again.
 LOOKBACK = timedelta(hours=6)
+# Miara accepts entries up to 3 years old. Stay a day inside so clocks never trip the cutoff.
+MAX_HISTORY_AGE = timedelta(days=365 * 3 - 1)
 
 # True while fetch() below is still the made-up sample. A bridge that is still the sample
 # refuses to send to a real family. Set it to False when you've written your own fetch().
@@ -375,10 +378,13 @@ def reading_key(r: dict) -> str:
 
 
 def send(client: Client, child_id: str | None, entries: list[dict], readings: list[dict], state: dict | None = None,
-         now: str | None = None) -> dict:
+         now: str | None = None, on_overlap: str = "suggest", on_batch_done=None) -> dict:
     """Send what changed, entries then readings, in batches. Returns a summary dict (see print_summary).
 
     Each row may carry its own child_id (one bridge, several children); `child_id` fills in the rest.
+    Pass `on_overlap="skip"` for historical imports so sleeps overlapping ones already in Miara are
+    skipped instead of queuing suggestions on Timeline. Pass `on_batch_done` to checkpoint `state`
+    after each batch (so hitting a daily limit resumes cleanly the next day).
     """
     state = state if state is not None else {}
     now = now or iso(datetime.now(timezone.utc))
@@ -386,19 +392,28 @@ def send(client: Client, child_id: str | None, entries: list[dict], readings: li
     readings = [dict(r, child_id=r.get("child_id") or child_id) for r in readings]
     entries, readings = unsent(entries, state, entry_key), unsent(readings, state, reading_key)
     replayed_before = client.replayed
-    summary = {"replayed": 0, "entries": {s: 0 for s in STATUSES}, "reasons": [], "readings_saved": 0, "readings_received": 0, "declared": []}
+    summary = {"replayed": 0, "entries": {s: 0 for s in STATUSES}, "overlap_skipped": 0, "reasons": [],
+               "readings_saved": 0, "readings_received": 0, "declared": []}
     for batch in batches(entries):
-        res = client.request("POST", "/events:batch", {"entries": batch})
+        body: dict = {"entries": batch}
+        if on_overlap == "skip":
+            body["on_overlap"] = "skip"
+        res = client.request("POST", "/events:batch", body)
         done = set()
         for r in res.get("results", []):
             status = r.get("status", "rejected")
             summary["entries"][status] = summary["entries"].get(status, 0) + 1
-            if status in ("suggested", "skipped", "rejected"):
+            if status == "skipped" and r.get("reason") == "overlap":
+                summary["overlap_skipped"] += 1
+                summary["reasons"].append((status, r.get("source_event_id"), _STATUS_WORDS["overlap"]))
+            elif status in ("suggested", "skipped", "rejected"):
                 summary["reasons"].append((status, r.get("source_event_id"), r.get("error") or _STATUS_WORDS[status]))
             if status != "rejected":
                 done.add(r.get("source_event_id"))
             note_kept(r, state, summary)
         mark_sent([e for e in batch if e["source_event_id"] in done], state, entry_key, now)
+        if on_batch_done is not None:
+            on_batch_done(state)
     if readings:
         summary["declared"] = declare_metrics(client, readings, state)
         for batch in batches(readings):
@@ -406,6 +421,8 @@ def send(client: Client, child_id: str | None, entries: list[dict], readings: li
             summary["readings_saved"] += res.get("saved", 0)
             summary["readings_received"] += res.get("received", len(batch))
             mark_sent(batch, state, reading_key, now)
+            if on_batch_done is not None:
+                on_batch_done(state)
     summary["replayed"] = client.replayed - replayed_before
     summary["sent"] = len(entries) + len(readings)
     return summary
@@ -440,7 +457,40 @@ def ended_in_miara(state: dict, source_event_id: str) -> str | None:
 _STATUS_WORDS = {
     "suggested": "overlaps a sleep someone logged; it waits for them to answer",
     "skipped": "someone deleted it in Miara or answered its suggestion, so it isn't brought back",
+    "overlap": "overlaps a sleep already in Miara; kept Miara's",
 }
+
+
+def filter_history_age(entries: list[dict], now: datetime) -> tuple[list[dict], int]:
+    """Drop entries older than Miara's 3-year window so imports don't send guaranteed rejections."""
+    cutoff = now - MAX_HISTORY_AGE
+    kept, dropped = [], 0
+    for e in entries:
+        at = e.get("started_at")
+        if at and parse_time(at) < cutoff:
+            dropped += 1
+        else:
+            kept.append(e)
+    return kept, dropped
+
+
+def summarize_history(entries: list[dict], readings: list[dict]) -> str:
+    """Compact count and date range for a history import preview (instead of dumping hundreds of rows)."""
+    kinds: dict[str, int] = {}
+    times: list[datetime] = []
+    for e in entries:
+        k = str(e.get("kind") or "entry")
+        kinds[k] = kinds.get(k, 0) + 1
+        if e.get("started_at"):
+            times.append(parse_time(e["started_at"]))
+    parts = [f"{n} {k}" + ("" if n == 1 else "s") for k, n in kinds.items()]
+    text = ", ".join(parts) if parts else "no entries"
+    if times:
+        lo, hi = min(times).strftime("%Y-%m-%d"), max(times).strftime("%Y-%m-%d")
+        text += f" ({lo})" if lo == hi else f" ({lo} to {hi})"
+    if readings:
+        text += f", {len(readings)} reading" + ("" if len(readings) == 1 else "s")
+    return text
 
 
 def print_summary(summary: dict, local_problems: list[tuple[str, str]], out=print) -> None:
@@ -538,6 +588,88 @@ def main(argv: list[str] | None = None, http=None, sleep=time.sleep, now=None) -
         except KeyboardInterrupt:
             print("\nStopped. Run python bridge.py setup to start again.")
             return 130
+
+    if given[:1] == ["import"]:
+        ip = argparse.ArgumentParser(prog="bridge.py import", description="Import older history from your device into Miara.")
+        rng = ip.add_mutually_exclusive_group()
+        rng.add_argument("--days", type=int, help="how many days back to import (default 30)")
+        rng.add_argument("--since", help="import from this ISO time (e.g. 2026-09-01T00:00:00Z)")
+        rng.add_argument("--all", action="store_true", help="import all available history (up to Miara's 3-year limit)")
+        ip.add_argument("--on-overlap", choices=["skip", "suggest"], default="skip",
+                        help="what to do when a sleep overlaps one already in Miara (default: skip)")
+        ip.add_argument("--sandbox", action="store_true", help="use the public sandbox token and its first child (made-up family)")
+        ip.add_argument("--dry-run", action="store_true", help="fetch and summarize what would be imported; send nothing")
+        ip.add_argument("--child", help="child id (or set MIARA_CHILD_ID)")
+        ip.add_argument("--state", help="state file (default state.json, or state.sandbox.json with --sandbox)")
+        ia = ip.parse_args(given[1:])
+        if ia.days is not None and ia.days < 1:
+            print("Error: --days must be at least 1.", file=sys.stderr)
+            return 1
+
+        base = os.environ.get("MIARA_BASE", DEFAULT_BASE)
+        token = SANDBOX_TOKEN if ia.sandbox else os.environ.get("MIARA_TOKEN", "")
+        child = ia.child or os.environ.get("MIARA_CHILD_ID", "")
+        state_path = Path(ia.state or ("state.sandbox.json" if ia.sandbox else "state.json"))
+        started = now or datetime.now(timezone.utc)
+        if ia.since:
+            since = parse_time(ia.since)
+        elif ia.all:
+            since = None
+        else:
+            since = started - timedelta(days=ia.days or 30)
+
+        try:
+            if not token and not ia.dry_run:
+                raise BridgeError("No token. Run python bridge.py setup to connect by signing in to Miara "
+                                  "(or make one in the app and set MIARA_TOKEN). To try it without one, run with --sandbox.")
+            if USING_SAMPLE_DATA and not ia.sandbox and not ia.dry_run:
+                raise BridgeError("fetch() is still the made-up sample, so this won't send it to a real family. "
+                                  "Write your own fetch() and map(), then set USING_SAMPLE_DATA = False. "
+                                  "To try the sample, run with --sandbox.")
+            client = Client(base, token, http=http, sleep=sleep)
+            state = load_state(state_path)
+            items = fetch(since)
+            entries, readings = map(items)
+            entries, dropped_old = filter_history_age(entries, started)
+            declared = {d["metric"] for d in DECLARED_METRICS}
+            entries, readings, problems = check(entries, readings, declared)
+            print(f"Found {summarize_history(entries, readings)}.")
+            if dropped_old:
+                print(f"  Left out {dropped_old} entr{'y' if dropped_old == 1 else 'ies'} older than 3 years (Miara's limit).")
+            if ia.dry_run:
+                for e in entries[:10]:
+                    print("  entry  ", canonical(e))
+                if len(entries) > 10:
+                    print(f"  … and {len(entries) - 10} more.")
+                for sid, why in problems:
+                    print(f"  would reject: {sid}: {why}")
+                print(f"Dry run (on_overlap={ia.on_overlap}): nothing was sent.")
+                return 0
+            if ia.sandbox and not child:
+                child = state.get("sandbox_child", "")
+            if not entries and not readings:
+                print("Nothing new to import.")
+                return 0
+            if not child and any(not row.get("child_id") for row in entries + readings):
+                if ia.sandbox:
+                    child = state["sandbox_child"] = pick_sandbox_child(client)
+                else:
+                    raise BridgeError("No child. Set MIARA_CHILD_ID (or pass --child). GET /children lists the ids this token is for.")
+            summary = send(client, child, entries, readings, state, now=iso(started),
+                           on_overlap=ia.on_overlap, on_batch_done=lambda st: save_state(state_path, st))
+            if summary["sent"] or problems:
+                print_summary(summary, problems)
+            else:
+                print("Everything in that range was already imported.")
+            state["last_import"] = iso(started)
+            save_state(state_path, state)
+            return 0
+        except DailyLimit as exc:
+            print(f"Stopped: {exc}\nProgress so far was saved. Run the same import command again tomorrow to finish.", file=sys.stderr)
+            return 3
+        except BridgeError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
 
     ap = argparse.ArgumentParser(description="Send your own device's data to Miara.")
     ap.add_argument("--every", type=int, metavar="SECONDS",

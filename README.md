@@ -87,6 +87,18 @@ Settings, in the environment:
 
 Flags: `--sandbox` (the public token and the sandbox's first child), `--dry-run`, `--since <time>`, `--full` (ignore the last sync and fetch everything), `--state <file>`, `--every <seconds>` (keep running; see below).
 
+### Importing older history
+
+When connecting a device that already has weeks or months of history, use `import` instead of stretching the live `LOOKBACK` window:
+
+```sh
+python bridge.py import --days 30 --dry-run   # compact count and date range, sends nothing
+python bridge.py import --days 30             # imports last 30 days, skipping sleeps already in Miara
+python bridge.py import --all                 # all available history (up to Miara's 3-year limit)
+```
+
+`import` sends `"on_overlap": "skip"` on `POST /events:batch` by default so historical sleeps that overlap ones already logged in Miara are skipped (`reason: "overlap"`) instead of queuing dozens of "Two versions" prompts on Timeline (pass `--on-overlap suggest` if you want them). Progress is saved after each 500-entry batch: if a large backfill hits the 2,000-entry daily limit, run the same command again tomorrow to pick up where it left off. `state["last_sync"]` is left untouched so ongoing live sync keeps working normally.
+
 ## Schedule it
 
 `state.json` remembers when the last run finished and what was sent. Each run asks `fetch` for everything since a little before the last run (`LOOKBACK`, 6 hours by default), because most services finish or correct a record after the fact: a sleep gets its end, a feed its amount. Only rows that changed since they were sent go to Miara, so re-reading is cheap. Nothing breaks if a run is late or is skipped.
@@ -111,7 +123,7 @@ The Action is optional, and it has a cost. A bridge is meant to run where your d
 ## The rules
 
 - **Every write is idempotent.** Each request carries an `Idempotency-Key` made from its content. Send the same batch again within 24 hours and Miara returns the first answer and saves nothing twice. Entries also carry your `source_event_id`: sending one again updates that entry instead of adding another. Readings are kept to the minute, one per child, metric and minute; a resend replaces it.
-- **Overlaps come back `suggested`.** If a device's sleep overlaps one a person logged, it isn't saved twice. It waits for them to answer. If they answer or delete it, a resend comes back `skipped`. Don't work around either.
+- **Overlaps come back `suggested` (or `skipped` during imports).** If a device's sleep overlaps one a person logged, it isn't saved twice. During live sync it waits for them to answer; if they answer or delete it, a resend comes back `skipped`. Don't work around either. During historical backfills (`import`), send `"on_overlap": "skip"` so overlapping sleeps are skipped cleanly (`reason: "overlap"`) without flooding Timeline.
 - **What people change stays.** A sleep sent without `ended_at` runs as the family's timer. If someone ends it or changes its times in Miara, later sends don't move that back: the result lists it in `kept`, `send()` remembers it, and `ended_in_miara()` tells your code the sleep is over.
 - **Vitals are records.** Heart rate, oxygen and breathing rate are kept and charted with real axes. Miara never interprets them, and neither should your bridge: no "normal", no "concerning", no advice.
 - **Readings are numbers or choices.** The only free text is an entry's `note`: what a person typed about it in the device's own app.

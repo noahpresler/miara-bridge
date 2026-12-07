@@ -346,5 +346,90 @@ class MainTests(unittest.TestCase):
             self.assertFalse((Path(tmp) / "s.json").exists())
 
 
+class HistoryImportTests(unittest.TestCase):
+    def test_send_with_on_overlap_skip_sends_field_and_reports_overlap_reason(self):
+        http = FakeHttp(Resp(200, {"results": [
+            {"source_event_id": "s:old", "status": "skipped", "reason": "overlap"},
+            {"source_event_id": "s:new", "status": "saved"},
+        ]}))
+        entries = [
+            {"source_event_id": "s:old", "kind": "sleep", "started_at": "2026-10-01T02:00:00Z", "ended_at": "2026-10-01T08:00:00Z"},
+            {"source_event_id": "s:new", "kind": "sleep", "started_at": "2026-10-02T02:00:00Z", "ended_at": "2026-10-02T08:00:00Z"},
+        ]
+        state = {}
+        s = bridge.send(client(http), CHILD, entries, [], state, on_overlap="skip")
+        self.assertEqual(http.calls[0]["body"]["on_overlap"], "skip")
+        self.assertEqual(s["entries"]["skipped"], 1)
+        self.assertEqual(s["overlap_skipped"], 1)
+        self.assertEqual(s["entries"]["saved"], 1)
+        self.assertTrue(any("kept Miara's" in why for _, _, why in s["reasons"]))
+
+    def test_send_default_omits_on_overlap_field(self):
+        http = FakeHttp(Resp(200, {"results": [{"source_event_id": "s:1", "status": "saved"}]}))
+        bridge.send(client(http), CHILD, [{"source_event_id": "s:1", "kind": "sleep", "started_at": "2026-11-18T02:00:00Z"}], [])
+        self.assertNotIn("on_overlap", http.calls[0]["body"])
+
+    def test_on_batch_done_checkpoints_before_daily_limit(self):
+        entries = [{"source_event_id": f"e{i}", "kind": "sleep", "started_at": "2026-11-13T09:00:00Z"} for i in range(501)]
+        first_batch = Resp(200, {"results": [{"source_event_id": f"e{i}", "status": "saved"} for i in range(500)]})
+        second_batch = Resp(429, {"error": {"code": "daily_limit", "message": "Done for today."}})
+        http = FakeHttp(first_batch, second_batch)
+        state = {}
+        checkpoints = []
+        with self.assertRaises(bridge.DailyLimit):
+            bridge.send(client(http), CHILD, entries, [], state, on_overlap="skip",
+                        on_batch_done=lambda st: checkpoints.append(len(st.get("sent", {}))))
+        self.assertEqual(checkpoints, [500])
+        self.assertEqual(len(state["sent"]), 500)
+
+    def test_filter_history_age_drops_entries_over_three_years(self):
+        now = datetime(2026, 12, 6, 12, 0, tzinfo=timezone.utc)
+        entries = [
+            {"source_event_id": "too-old", "kind": "sleep", "started_at": "2023-12-01T00:00:00Z"},
+            {"source_event_id": "ok", "kind": "sleep", "started_at": "2024-01-01T00:00:00Z"},
+        ]
+        kept, dropped = bridge.filter_history_age(entries, now)
+        self.assertEqual([e["source_event_id"] for e in kept], ["ok"])
+        self.assertEqual(dropped, 1)
+
+    def test_summarize_history_is_compact_with_date_range(self):
+        entries = [
+            {"source_event_id": "a", "kind": "sleep", "started_at": "2026-10-01T02:00:00Z"},
+            {"source_event_id": "b", "kind": "sleep", "started_at": "2026-11-15T02:00:00Z"},
+            {"source_event_id": "c", "kind": "diaper", "started_at": "2026-11-10T09:00:00Z"},
+        ]
+        txt = bridge.summarize_history(entries, [{"metric": "room_temp_c"}])
+        self.assertIn("2 sleeps", txt)
+        self.assertIn("1 diaper", txt)
+        self.assertIn("2026-10-01 to 2026-11-15", txt)
+        self.assertIn("1 reading", txt)
+
+    def test_import_command_uses_skip_overlap_and_preserves_last_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state_path = Path(tmp) / "s.json"
+            state_path.write_text(json.dumps({"last_sync": "2026-11-18T10:00:00Z"}))
+            def saved(body):
+                return Resp(200, {"results": [{"source_event_id": e["source_event_id"], "status": "saved"} for e in body["entries"]]})
+            http = FakeHttp(Resp(200, {"children": [{"id": CHILD}]}), saved,
+                            Resp(200, {"metric": "x.sample.score", "saved": True}),
+                            Resp(200, {"saved": 11, "received": 11}))
+            code = bridge.main(["import", "--days", "30", "--sandbox", "--state", str(state_path)],
+                               http=http, sleep=lambda s: None, now=datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc))
+            self.assertEqual(code, 0)
+            batch_call = next(c for c in http.calls if c["url"].endswith("/events:batch"))
+            self.assertEqual(batch_call["body"]["on_overlap"], "skip")
+            state = json.loads(state_path.read_text())
+            self.assertEqual(state["last_sync"], "2026-11-18T10:00:00Z")
+            self.assertEqual(state["last_import"], "2026-11-18T12:00:00Z")
+
+    def test_import_dry_run_sends_nothing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            http = FakeHttp(Resp(500))
+            code = bridge.main(["import", "--all", "--sandbox", "--dry-run", "--state", str(Path(tmp) / "s.json")],
+                               http=http, sleep=lambda s: None, now=datetime(2026, 11, 18, 12, 0, tzinfo=timezone.utc))
+            self.assertEqual(code, 0)
+            self.assertEqual(http.calls, [])
+
+
 if __name__ == "__main__":
     unittest.main()
